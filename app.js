@@ -4,6 +4,8 @@ const REMINDER_MINUTES = [10, 5, 1];
 const REMINDER_CHECK_GRACE_MS = 70 * 1000;
 const ACTIVE_LOOKBACK_MINUTES = 30;
 const ACTIVE_MIN_WIDTH_PERCENT = 8;
+const JOIN_BEFORE_MINUTES = 10;
+const JOIN_AFTER_MINUTES = 2;
 
 const fallbackData = {
   events: {
@@ -46,11 +48,11 @@ const state = {
   reminders: normalizeReminderSettings(),
   notified: new Set(),
   openReminderKey: null,
-  windowMinutes: 120,
+  windowMinutes: Number(localStorage.getItem("gw2WindowMinutes") || 120),
   futureMinutes: 15,
-  category: "All",
-  search: "",
-  activeOnly: false
+  category: localStorage.getItem("gw2Category") || "All",
+  search: localStorage.getItem("gw2Search") || "",
+  activeOnly: localStorage.getItem("gw2ActiveOnly") === "true"
 };
 
 const els = {
@@ -64,6 +66,12 @@ const els = {
   nowLabel: document.querySelector("#nowLabel"),
   nextEventLabel: document.querySelector("#nextEventLabel"),
   dataStatus: document.querySelector("#dataStatus"),
+  activeSummary: document.querySelector("#activeSummary"),
+  eventBriefing: document.querySelector(".event-briefing"),
+  activeNowList: document.querySelector("#activeNowList"),
+  soonList: document.querySelector("#soonList"),
+  reminderSummary: document.querySelector("#reminderSummary"),
+  reminderHealth: document.querySelector("#reminderHealth"),
   markedList: document.querySelector("#markedList"),
   clearMarks: document.querySelector("#clearMarks"),
   timeHeader: document.querySelector("#timeHeader"),
@@ -76,6 +84,7 @@ let reminderAnchor = null;
 let audioContext = null;
 let bellAudio = null;
 let bellDataUrl = null;
+let reminderSetupStarted = false;
 
 function rgb(bg, fallback = "rgb(238, 221, 221)") {
   if (!Array.isArray(bg)) return bg || fallback;
@@ -97,6 +106,27 @@ function formatTime(date, withSeconds = false) {
     minute: "2-digit",
     second: withSeconds ? "2-digit" : undefined
   }).format(date);
+}
+
+function formatMinutes(minutes) {
+  if (minutes < 1) return "now";
+  if (minutes === 1) return "1 min";
+  return `${minutes} min`;
+}
+
+function eventTimeHint(item, now = new Date()) {
+  if (item.start <= now && item.end > now) {
+    return `Ends ${formatTime(item.end)} (${formatMinutes(Math.ceil((item.end - now) / 60000))})`;
+  }
+  return `Starts ${formatTime(item.start)} (${formatMinutes(Math.ceil((item.start - now) / 60000))})`;
+}
+
+function joinWindowHint(item, now = new Date()) {
+  const minutesToStart = Math.ceil((item.start - now) / 60000);
+  if (minutesToStart > 0) return `Starts ${formatTime(item.start)} (${formatMinutes(minutesToStart)})`;
+  const minutesSinceStart = Math.floor((now - item.start) / 60000);
+  if (minutesSinceStart <= 0) return `Starting now`;
+  return `Started ${formatMinutes(minutesSinceStart)} ago`;
 }
 
 function minuteStart(date) {
@@ -188,7 +218,8 @@ function renderHeader(start, end) {
 function segmentHtml(item, start, end) {
   const name = item.segment.name || "";
   if (!name) return "";
-  const active = item.start <= new Date() && item.end > new Date();
+  const now = new Date();
+  const active = item.start <= now && item.end > now;
   const originalLeft = Math.max(0, ((item.start - start) / (end - start)) * 100);
   const right = Math.min(100, ((item.end - start) / (end - start)) * 100);
   const left = active ? Math.max(0, Math.min(originalLeft, right - ACTIVE_MIN_WIDTH_PERCENT)) : originalLeft;
@@ -201,6 +232,7 @@ function segmentHtml(item, start, end) {
   return `
     <div class="segment${active ? " active" : ""}${marked ? " reminded" : ""}" data-reminder-card="${escapeAttr(occurrenceKey)}" data-reminder-repeat-card="${escapeAttr(repeatKey)}" style="left:${left}%;width:${width}%;background:${rgb(item.segment.bg)}">
       ${name ? `<a class="event-name" href="${link}" target="_blank" rel="noreferrer">${name}</a>` : ""}
+      <span class="event-time-hint">${eventTimeHint(item, now)}</span>
       ${name ? `<div class="event-meta">
         ${chat ? `<span class="chatlink">${chat}</span><button class="mini-button" type="button" data-copy="${escapeAttr(chat)}">Copy</button>` : ""}
         <button class="mini-button" type="button" data-reminder-occurrence="${escapeAttr(occurrenceKey)}" data-reminder-repeat="${escapeAttr(repeatKey)}" data-reminder-name="${escapeAttr(name)}">${marked ? "Marked" : "Remind"}</button>
@@ -384,6 +416,7 @@ function renderRows() {
     : `<div class="empty-state">No events match the current filters.</div>`;
   requestAnimationFrame(fitRowsToContents);
   updateNextEvent();
+  renderEventBriefing();
   renderMarked();
   checkReminders();
 }
@@ -427,6 +460,81 @@ function updateNextEvent() {
     .sort((a, b) => a.start - b.start)[0];
 
   els.nextEventLabel.textContent = next ? `${next.segment.name} at ${formatTime(next.start)}` : "None found soon";
+}
+
+function renderEventBriefing() {
+  if (!state.rows.length) return;
+  const now = new Date();
+  const soonEnd = new Date(now.getTime() + 30 * 60000);
+  const joinStart = new Date(now.getTime() - JOIN_AFTER_MINUTES * 60000);
+  const joinEnd = new Date(now.getTime() + JOIN_BEFORE_MINUTES * 60000);
+  const rows = visibleRows();
+  const occurrences = rows
+    .flatMap((row) => buildOccurrences(row, now, soonEnd))
+    .filter((item) => item.segment.name && item.end > now);
+  const joinable = rows
+    .flatMap((row) => buildOccurrences(row, joinStart, joinEnd))
+    .filter((item) => item.segment.name && item.start >= joinStart && item.start <= joinEnd)
+    .sort((a, b) => Math.abs(a.start - now) - Math.abs(b.start - now))
+    .slice(0, 5);
+  const soon = occurrences
+    .filter((item) => item.start > new Date(now.getTime() + JOIN_BEFORE_MINUTES * 60000))
+    .sort((a, b) => a.start - b.start)
+    .slice(0, 5);
+
+  els.activeSummary.textContent = `${JOIN_BEFORE_MINUTES} before / ${JOIN_AFTER_MINUTES} after`;
+  els.activeNowList.innerHTML = joinable.length
+    ? joinable.map((item) => briefingItemHtml(item, "join")).join("")
+    : `<div class="empty-state">Nothing is in the fresh-start window right now.</div>`;
+  els.soonList.innerHTML = soon.length
+    ? soon.map((item) => briefingItemHtml(item, "soon")).join("")
+    : `<div class="empty-state">Nothing else starts in the next 30 minutes for these filters.</div>`;
+  renderReminderHealth();
+}
+
+function briefingItemHtml(item, status) {
+  const chat = item.segment.chatlink ? item.segment.chatlink.trim() : "";
+  const repeatKey = markKey(item.row, item.segment);
+  const marked = hasReminder(item);
+  return `
+    <div class="briefing-item ${status}">
+      <div>
+        <a href="${wikiLink(item.segment.link || item.row.link || item.segment.name)}" target="_blank" rel="noreferrer">${item.segment.name}</a>
+        <span>${item.row.category} / ${item.row.name} - ${status === "join" ? joinWindowHint(item) : eventTimeHint(item)}</span>
+      </div>
+      <div class="briefing-actions">
+        ${chat ? `<button class="mini-button" type="button" data-copy="${escapeAttr(chat)}">Copy</button>` : ""}
+        <button class="mini-button" type="button" data-reminder-occurrence="${escapeAttr(item.key)}" data-reminder-repeat="${escapeAttr(repeatKey)}" data-reminder-name="${escapeAttr(item.segment.name)}">${marked ? "Marked" : "Remind"}</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderReminderHealth() {
+  const reminderCount = state.rows
+    .flatMap((row) => buildOccurrences(row, new Date(), new Date(Date.now() + 24 * 60 * 60000)))
+    .filter((item) => item.segment.name && hasReminder(item) && item.start >= new Date())
+    .length;
+  const audioReady = audioContext?.state === "running" || !!bellAudio;
+  const notificationState = "Notification" in window ? Notification.permission : "unsupported";
+  els.reminderSummary.textContent = reminderCount ? `${reminderCount} queued` : "None set";
+  updateReminderButton(audioReady, notificationState);
+  const popupLabel = notificationState === "denied" ? "Blocked by browser" : notificationState;
+  els.reminderHealth.innerHTML = `
+    <div class="health-row"><span>Bell sound</span><strong>${audioReady ? "Ready" : "Click enable"}</strong></div>
+    <div class="health-row"><span>Desktop popups</span><strong>${popupLabel}</strong></div>
+    <div class="health-row"><span>Checks</span><strong>Every 15 sec</strong></div>
+  `;
+}
+
+function updateReminderButton(audioReady = audioContext?.state === "running" || !!bellAudio, notificationState = "Notification" in window ? Notification.permission : "unsupported") {
+  if (audioReady && notificationState === "granted") {
+    els.notifyButton.textContent = "Reminders ready";
+  } else if (audioReady) {
+    els.notifyButton.textContent = "Sound ready";
+  } else {
+    els.notifyButton.textContent = "Enable reminders + sound";
+  }
 }
 
 function renderMarked() {
@@ -505,6 +613,29 @@ async function unlockAudio() {
     audio.muted = false;
     return false;
   }
+}
+
+async function prepareReminderAccess({ announce = false } = {}) {
+  if (reminderSetupStarted && !announce) return;
+  reminderSetupStarted = true;
+
+  const audioReady = await unlockAudio();
+  let notificationState = "unsupported";
+  if ("Notification" in window) {
+    notificationState = Notification.permission;
+    if (notificationState === "default") {
+      notificationState = await Notification.requestPermission();
+    }
+  }
+
+  updateReminderButton(audioReady, notificationState);
+  renderReminderHealth();
+
+  if (!announce) return;
+  if (audioReady && notificationState === "granted") showToast("Reminders are ready with sound and desktop popups.");
+  else if (audioReady) showToast("Sound reminders are ready. Desktop popups were not enabled.");
+  else if (notificationState === "granted") showToast("Desktop popups are ready. Sound may need another click.");
+  else showToast("Reminders need browser permission or one more click.");
 }
 
 function playBell() {
@@ -650,10 +781,24 @@ async function loadData() {
 function renderFilters() {
   const selected = state.category;
   els.categoryFilter.innerHTML = state.categories.map((category) => `<option ${category === selected ? "selected" : ""}>${category}</option>`).join("");
+  if (!state.categories.includes(state.category)) {
+    state.category = "All";
+    els.categoryFilter.value = "All";
+  }
+  els.searchInput.value = state.search;
+  els.windowSelect.value = String(state.windowMinutes);
+  els.activeOnly.checked = state.activeOnly;
 }
 
 function persistReminders() {
   localStorage.setItem("gw2ReminderSettingsV2", JSON.stringify(state.reminders));
+}
+
+function persistViewSettings() {
+  localStorage.setItem("gw2Category", state.category);
+  localStorage.setItem("gw2Search", state.search);
+  localStorage.setItem("gw2WindowMinutes", String(state.windowMinutes));
+  localStorage.setItem("gw2ActiveOnly", String(state.activeOnly));
 }
 
 els.timerRows.addEventListener("click", (event) => {
@@ -665,7 +810,21 @@ els.timerRows.addEventListener("click", (event) => {
   }
   if (reminder) {
     event.stopPropagation();
-    unlockAudio();
+    prepareReminderAccess();
+    renderReminderPopover(reminder);
+  }
+});
+
+els.eventBriefing.addEventListener("click", (event) => {
+  const copy = event.target.closest("[data-copy]");
+  const reminder = event.target.closest("[data-reminder-occurrence]");
+  if (copy) {
+    hideReminderPopover();
+    copyText(copy.dataset.copy);
+  }
+  if (reminder) {
+    event.stopPropagation();
+    prepareReminderAccess();
     renderReminderPopover(reminder);
   }
 });
@@ -699,34 +858,27 @@ els.markedList.addEventListener("click", (event) => {
   renderRows();
 });
 
-els.notifyButton.addEventListener("click", async () => {
-  const audioReady = await unlockAudio();
-  if (!("Notification" in window)) {
-    showToast(audioReady ? "Bell reminders enabled. Desktop notifications are not supported here." : "Desktop notifications are not supported here.");
-    return;
-  }
-  const permission = await Notification.requestPermission();
-  if (permission === "granted" && audioReady) showToast("Reminders enabled with bell sound.");
-  else if (permission === "granted") showToast("Desktop reminders enabled. Bell sound may need another click.");
-  else if (audioReady) showToast("Bell reminders enabled. Desktop notifications were not enabled.");
-  else showToast("Reminders were not enabled.");
-});
+els.notifyButton.addEventListener("click", () => prepareReminderAccess({ announce: true }));
 
 els.refreshButton.addEventListener("click", loadData);
 els.categoryFilter.addEventListener("change", () => {
   state.category = els.categoryFilter.value;
+  persistViewSettings();
   renderRows();
 });
 els.searchInput.addEventListener("input", () => {
   state.search = els.searchInput.value;
+  persistViewSettings();
   renderRows();
 });
 els.windowSelect.addEventListener("change", () => {
   state.windowMinutes = Number(els.windowSelect.value);
+  persistViewSettings();
   renderRows();
 });
 els.activeOnly.addEventListener("change", () => {
   state.activeOnly = els.activeOnly.checked;
+  persistViewSettings();
   renderRows();
 });
 els.clearMarks.addEventListener("click", () => {
@@ -741,6 +893,8 @@ window.addEventListener("resize", () => {
   positionReminderPopover(reminderAnchor);
 });
 window.addEventListener("scroll", () => positionReminderPopover(reminderAnchor), true);
+window.addEventListener("pointerdown", () => prepareReminderAccess(), { once: true, capture: true });
+window.addEventListener("keydown", () => prepareReminderAccess(), { once: true, capture: true });
 
 loadData();
 window.setInterval(renderRows, 60 * 1000);
